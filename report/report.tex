@@ -1,0 +1,315 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=20mm,includeheadfoot,headheight=20pt,headsep=6mm,footskip=10mm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage[font=small,skip=3pt]{caption}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+\setlength{\intextsep}{6pt}
+
+\newcommand{\StudentNames}{Louis Bollinne (s225857), Evan Jeanpierre (S212821)}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small ELEN0062 Project 3}
+\fancyhead[R]{\small 2026--2027}
+\fancyfoot[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\renewcommand{\footrulewidth}{0pt}
+
+\begin{document}
+
+\begin{center}
+  {\large\bfseries Project 3: Vessel type classification from AIS tracks}\par
+  {\small\StudentNames}
+\end{center}
+
+\section{Introduction}
+
+The goal is to predict the type of a vessel among six classes, from 1 to 3 hours of AIS positions and from its declared length and width. Each example therefore combines a sequence of variable length with two static values. We compare four approaches. Three of them need an input vector of fixed size, so we summarise each track by 43 features and use quadratic discriminant analysis (QDA), a decision tree and gradient boosting. The fourth one, a 1D convolutional network (CNN), reads the sequence directly. Our final model is gradient boosting, with an estimated accuracy of $81.5\%$ on new vessels, against $49.7\%$ for the 1-nearest neighbour of the starter code.
+
+  {\sloppy Each method has its own script: \texttt{baseline.py}, \texttt{qda.py}, \texttt{cnn\_1d.py}, \texttt{decision\_tree.py} and \texttt{gradient\_boosting.py}. The complementary experiments and the figures come from \texttt{analysis.py}.\par}
+
+\section{Data exploration}
+\label{sec:data}
+
+\paragraph{Classes and vessels.} The learning set contains 20\,559 tracks from 6\,114 vessels. The number of tracks per class is almost balanced, from 3\,171 for Passenger to 3\,500 for Cargo, Recreational, Service and Tanker, so always predicting the same class would only give $17\%$ and the accuracy is a reasonable criterion. The number of vessels per class is much less balanced: there are 2\,436 recreational boats, but only 454 passenger ships and 524 fishing vessels. Each vessel has between 1 and 10 tracks. The tracks of a same vessel are not independent, and we take this into account in the validation (Section~\ref{sec:protocol}).
+
+\paragraph{Data quality.} Half of the tracks have at least 36 positions, but some have only 10, and $24\%$ contain a gap of more than 10 minutes. The heading is missing for $25.7\%$ of the positions, while the speed and the course are rarely missing. The dimensions are missing for $2.2\%$ of the tracks. These values are not missing at random. The dimensions are missing for $7.5\%$ of the recreational tracks and never for tankers, and on average the heading is missing for $88\%$ of the positions of a recreational track, against $2\%$ for a cargo ship. We therefore keep the fraction of missing headings as a feature.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.78\textwidth]{fig_examples.png}
+  \caption{Five tracks of each class, shifted to start at $(0,0)$. The scales differ between the plots.}
+  \label{fig:examples}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.78\textwidth]{fig_features.png}
+  \caption{Distribution of six features per class (box plots without outliers).}
+  \label{fig:features}
+\end{figure}
+
+\paragraph{What separates the classes.} Figures~\ref{fig:examples} and~\ref{fig:features} suggest three groups of classes:
+\begin{itemize}
+  \item Cargo ships and tankers are large and narrow, and they follow almost straight lines at 10 to 12 knots. Their movements are similar, so they can mostly be separated by their dimensions: the median length is 170\,m for tankers and 118\,m for cargo ships, and tankers are a little wider for their length.
+  \item Recreational boats are small (12\,m in median) and almost never send their heading. Fishing vessels have a similar shape but are a bit longer, and they move slowly.
+  \item Passenger and service vessels have wide boxes for almost every feature, so these classes seem to contain very different ships.
+\end{itemize}
+We therefore expected most confusions to be between Cargo and Tanker, and around Passenger and Service.
+
+\section{Representation of the tracks}
+
+\paragraph{Cleaning.} The AIS codes that mean ``not available'' (speed of $102.3$ knots, angles of $360^\circ$) are replaced by missing values. In practice, only the course contains some ($0.1\%$ of the positions). Differences between angles are brought back between $0^\circ$ and $180^\circ$, so that going from $359^\circ$ to $1^\circ$ is a turn of $2^\circ$ and not of $358^\circ$.
+
+\paragraph{Features.} Table~\ref{tab:features} lists the 43 features used by QDA, the decision tree and gradient boosting. We chose them from what we saw in Section~\ref{sec:data}: the speed of the vessel, its turns, its position, the transmission of its data and its shape. We use quantiles because they are less sensitive than the mean to a few wrong positions. Turns and drifts are only computed above $0.5$ knot, since the course of a vessel that does not move has no meaning.
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{llc}
+    \toprule
+    Group         & Features                                                                                  & Number \\
+    \midrule
+    Movement      & mean, std, $10\%$, $50\%$ and $90\%$ quantiles of: speed, $|$turn$|$, $|$acceleration$|$, & 25     \\
+                  & drift ($|\text{heading}-\text{course}|$), speed computed from the positions               &        \\
+    Speed regimes & maximum speed, fractions of positions stopped, slow (0.5--5 kn), fast ($>15$ kn)          & 4      \\
+    Transmission  & number of positions, duration, largest gap, fraction of missing headings                  & 4      \\
+    Geometry      & total distance, start-to-end distance, straightness, latitude and longitude ranges        & 5      \\
+    Location      & mean latitude, mean longitude                                                             & 2      \\
+    Static        & length, width, length/width ratio                                                         & 3      \\
+    \bottomrule
+  \end{tabular}
+  \caption{The 43 features computed for each track. The straightness is the start-to-end distance divided by the total distance.}
+  \label{tab:features}
+\end{table}
+
+\paragraph{Sequences.} The CNN does not use these features. Each track is a sequence of at most 37 positions with 14 channels: speed, acceleration, course, turn, drift, displacements in km, latitude, longitude, time step and an indicator of missing heading. A 15th channel, equal to 1 for the real positions and 0 otherwise, tells the network where the track ends. Angles are coded by their sine and cosine, since $0^\circ$ and $360^\circ$ are the same direction. Short tracks are completed with zeros, and a mask tells the network which positions are real.
+
+\section{Model selection and assessment}
+\label{sec:protocol}
+
+\paragraph{Splitting by vessel.} The test set only contains vessels that are not in the learning set, and the validation should reproduce this situation. All the tracks of a vessel are therefore always in the same fold (\texttt{StratifiedGroupKFold}, which also keeps similar class proportions in the folds). Section~\ref{sec:leakage} shows the effect of this choice.
+
+\paragraph{Two levels of cross-validation.} If the hyperparameters are chosen and the accuracy is estimated on the same folds, the estimate is optimistic, because the best of many configurations is partly the luckiest one (selection bias). As in the course, we therefore use two levels of cross-validation:
+\begin{enumerate}
+  \item The outer loop (5 folds) is only used for the assessment. Each fold is predicted by a model that has never seen it.
+  \item The inner loop (3 folds, on the 4 remaining outer folds) is used for the selection of the hyperparameters by accuracy.
+  \item For the final model, the selection is done again by a 5-fold cross-validation on the whole learning set, and the model is retrained on all the data with the chosen configuration.
+\end{enumerate}
+Every step that learns something from the data (imputation, transformation, feature selection) is done again inside each training fold, so the outer loop evaluates the whole procedure.
+
+The baseline and the CNN are exceptions. The baseline has no hyperparameter to select, so a simple cross-validation is enough. For the CNN, a grid search would have been too slow: we fixed the architecture beforehand, and the inner level only chooses the number of epochs by early stopping, on one eighth of the training vessels.
+
+\paragraph{Comparison.} All methods are evaluated on the same five outer folds, so they can be compared fold by fold.
+
+\paragraph{Criteria.} We use the two criteria of the statement: the accuracy, and the Brier score $BS=\frac1N\sum_i\sum_c(y_{i,c}-\hat p_{i,c})^2$, for which lower is better. As a reference, predicting $1/6$ for every class gives a Brier score of $5/6\approx0.833$.
+
+\section{Approaches}
+
+\subsection{Baseline: 1-nearest neighbour}
+
+This is the model of the starter code: a 1-NN on two standardised features, the mean speed and the length. We only use it for comparison, as the level that the other methods have to beat. It is not a candidate for the final model, so we did not tune it and did not submit its predictions.
+
+\subsection{Quadratic discriminant analysis}
+
+QDA is the quadratic version of linear discriminant analysis, which the course mentions among the linear classification methods. It models each class $c$ by a Gaussian distribution with its own mean $\mu_c$ and its own covariance matrix $\Sigma_c$, and predicts the class with the highest posterior probability:
+\begin{equation*}
+  P(c\,|\,x) \propto \pi_c\,|\Sigma_c|^{-1/2}\exp\left(-\tfrac12(x-\mu_c)^T\Sigma_c^{-1}(x-\mu_c)\right).
+\end{equation*}
+LDA uses the same covariance matrix for all the classes, which gives linear boundaries. We chose QDA because the classes clearly have different spreads (Figure~\ref{fig:features}). Its variance is higher, since six covariance matrices have to be estimated.
+
+The method is applied in four steps: missing values are replaced by the median, each feature is standardised, a univariate filter keeps the $k$ features with the highest ANOVA $F$-statistic, and QDA is trained on them. The $F$-test generalises the $t$-test of the course to more than two classes: it compares the variance of the class means of a feature to its variance inside the classes. To limit the variance, the covariances are regularised, $\Sigma_c \leftarrow (1-\lambda)\Sigma_c+\lambda I$. We select $k\in\{10,15,20,25,30,35\}$ and $\lambda\in\{0.001,0.01,0.1,0.3\}$.
+
+\subsection{Decision tree}
+
+A tree tests one feature at each node and predicts the class proportions of the leaf. A fully grown tree overfits, so we control its complexity by pre-pruning: maximum depth in $\{5,10,15,\text{none}\}$ and minimum leaf size in $\{5,20,50\}$. No scaling is needed, since a test $x_j\le t$ only depends on the order of the values. Missing values need no imputation either: at each node they are sent to the side that gives the best split. We also use the tree because it is the base model of gradient boosting.
+
+\subsection{Gradient boosting}
+
+Gradient boosting adds small regression trees one after the other. Each new tree is fitted on the pseudo-residuals, i.e.\ the negative gradient of the loss at the current predictions, and is added with a learning rate $\mu$:
+\begin{equation*}
+  \hat y(x) \leftarrow \hat y(x)+\mu\,\hat y_t(x).
+\end{equation*}
+We use \texttt{HistGradientBoostingClassifier}, an implementation that groups the values of each feature into at most 255 intervals before searching for the thresholds.
+
+The learning rate, the number of iterations $T$ and the size of the trees interact: a smaller $\mu$ requires more trees. Instead of a full grid, we compare four reasonable combinations (Table~\ref{tab:gb}). The early stopping of scikit-learn is disabled, because its internal validation set is not split by vessel.
+
+\subsection{1D convolutional network}
+
+A convolutional layer applies the same small filters all along the sequence, so a pattern such as a slowdown followed by a turn can be detected anywhere in the track, with far fewer weights than a fully connected layer. Our network has:
+\begin{itemize}
+  \item three convolutional layers with ReLU (64, 64 and 128 filters of sizes 5, 5 and 3), the first two followed by a max pooling of size 2, so the 37 positions are reduced to 9;
+  \item the output of the last layer is flattened and concatenated with the static information (logarithms of the length and the width, and two indicators of missing values);
+  \item a fully connected layer of 128 neurons and a softmax output.
+\end{itemize}
+It has about 199\,000 weights and is trained with the cross-entropy, mini-batches of 128 tracks and the Adam optimiser (learning rate $10^{-3}$). To limit overfitting, we use early stopping (at most 60 epochs, stopped after 8 epochs without improvement), weight decay ($10^{-4}$) and dropout ($0.3$).
+
+\section{Results}
+
+\subsection{Comparison of the approaches}
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{llccc}
+    \toprule
+    Method                             & Input                          & Accuracy       & Std between folds & Brier score    \\
+    \midrule
+    Baseline 1-NN                      & 2 features                     & 0.497          & 0.007             & 1.007          \\
+    QDA                                & 43 features, 25 to 35 selected & 0.602          & 0.019             & 0.581          \\
+    1D CNN                             & sequence + dimensions          & 0.695          & 0.015             & 0.415          \\
+    Decision tree                      & 43 features                    & 0.727          & 0.008             & 0.407          \\
+    \textbf{Gradient boosting (final)} & 43 features                    & \textbf{0.815} & 0.010             & \textbf{0.274} \\
+    \bottomrule
+  \end{tabular}
+  \caption{Summary of our approaches, evaluated on the same five outer folds grouped by vessel (20\,559 tracks).}
+  \label{tab:results}
+\end{table}
+
+Gradient boosting has the best results. It is about 9 points above the decision tree, which is second, while the standard deviation between folds is about 1 point. The CNN is 3 points below the tree, with a slightly worse Brier score.
+
+The baseline is above chance, but its Brier score is worse than the one of a uniform prediction ($0.833$). A 1-NN only predicts probabilities of 0 or 1, so each error costs the maximum of 2.
+
+\subsection{QDA}
+
+QDA gains about 10 points over the baseline but stays far behind the other methods. Over the whole grid, the accuracy varies between $52.5\%$ and $60.5\%$. The best regularisation is $\lambda=0.3$, the largest value of the grid, with $k$ between 25 and 35, so reducing the variance helps and a larger $\lambda$ might help a little more. We think the main problem is the bias, for three reasons:
+\begin{itemize}
+  \item The features are not Gaussian, and the standardisation does not change the shape of their distributions. Several features have many identical values. For example, the fraction of missing headings is most often exactly 0 or 1 (Figure~\ref{fig:features}).
+  \item One Gaussian per class is too simple for classes that mix several kinds of ships. Passenger and Service only have a recall of $38\%$ and $42\%$.
+  \item The filter ranks each feature alone. It keeps redundant features (the mean, the three quantiles and the maximum of the speed are all selected) and leaves out the mean longitude, although Table~\ref{tab:groups} shows that the location helps gradient boosting.
+\end{itemize}
+In addition, a third of the cargo ships are predicted as tankers: the two classes overlap too much to be separated by two wide Gaussians.
+
+\subsection{Decision tree and gradient boosting}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\textwidth]{fig_complexity.png}
+  \caption{Accuracy on the training folds and on the test fold as a function of the complexity (mean over the five outer folds). Left: tree with at least 5 objects per leaf. Right: gradient boosting with the final configuration, evaluated after 10 to 1000 iterations; the dashed line is the selected number of iterations.}
+  \label{fig:complexity}
+\end{figure}
+
+\paragraph{Decision tree.} Figure~\ref{fig:complexity} (left) shows the usual behaviour. Up to a depth of 4, the two curves are close and low, so the tree underfits (high bias). The test accuracy is the highest at depth 10 ($73.1\%$). Beyond that depth, the training accuracy keeps increasing up to $92\%$ while the test accuracy slowly decreases, because the tree starts to fit the noise of the training set (high variance). The selected configuration is a depth of 10 with at least 5 objects per leaf, but the configuration selected in the outer folds changes from one fold to another, which also shows that single trees are unstable. The tree is still much better than QDA with the same features, because it does not assume Gaussian features.
+
+\paragraph{Gradient boosting.} Combining many small trees adds 9 points. Each tree has at most 31 leaves and corrects the errors of the previous ones, which reduces the bias, while the low learning rate and the minimum of 50 objects per leaf limit the variance.
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{ccccc}
+    \toprule
+    Learning rate $\mu$ & Max. leaves & Iterations $T$ & Min. objects per leaf & CV accuracy     \\
+    \midrule
+    0.10                & 15          & 200            & 20                    & 0.8138          \\
+    0.05                & 31          & 300            & 20                    & 0.8158          \\
+    0.05                & 15          & 400            & 50                    & 0.8142          \\
+    \textbf{0.03}       & \textbf{31} & \textbf{500}   & \textbf{50}           & \textbf{0.8174} \\
+    \bottomrule
+  \end{tabular}
+  \caption{Configurations of gradient boosting compared on the whole learning set (5-fold CV by vessel).}
+  \label{tab:gb}
+\end{table}
+
+The four configurations are within $0.4$ point of each other (Table~\ref{tab:gb}) and the outer folds do not all select the same one, so the result depends little on these choices. The $0.8174$ of the selected configuration was used for the selection and is slightly optimistic. The nested cross-validation gives $0.8145$. The difference is small because we only compared four similar configurations.
+
+Figure~\ref{fig:complexity} (right) shows that the model classifies the training set almost perfectly after 500 iterations, while the test accuracy stays around $0.82$ up to 1000 iterations. The Brier score is the lowest between 200 and 300 iterations ($0.267$) and then increases ($0.273$ at 500 and $0.292$ at 1000). Boosting overfits when $T$ increases, as seen in the course, and here the overfitting is visible in the probabilities before it is visible in the accuracy.
+
+\subsection{CNN}
+
+The CNN has the same information as gradient boosting, but it has to learn by itself what to compute from the positions. It reaches $69.5\%$, 12 points below gradient boosting. The best epoch is reached early, between 7 and 12 epochs, and the validation loss does not improve afterwards, so the network overfits quickly despite dropout and weight decay. We see two possible explanations. The learning set is small for a neural network: the 20\,559 tracks come from only 6\,114 vessels, and only about 450 of them are passenger ships. Some of our features, such as the quantiles, the largest gap or the straightness, are also hard to compute with a few convolutional layers.
+
+We only tried one architecture and did not tune its learning rate or its size, so the CNN could probably do better.
+
+\section{Analysis of the final model}
+
+\subsection{Confusion matrix}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.46\textwidth]{fig_confusion.png}
+  \caption{Confusion matrix of gradient boosting (nested cross-validation), normalised by row: the diagonal is the recall of each class.}
+  \label{fig:confusion}
+\end{figure}
+
+Figure~\ref{fig:confusion} agrees with the exploration. Recreational boats ($93\%$) and fishing vessels ($87\%$) are the best recognised.
+
+Cargo ships and tankers are confused with each other: $14\%$ of the cargo ships and $19\%$ of the tankers. Merging the two classes would raise the accuracy from $81.5\%$ to $87.1\%$. Since the two classes behave the same way at sea, we think that many of these errors cannot be avoided with these data.
+
+Passenger has the lowest recall ($74\%$) but a good precision ($85\%$). The model misses the atypical passenger ships, which are mostly predicted as Service. Both classes contain small vessels that often stop in harbours.
+
+Service has a low recall ($76\%$) and a low precision ($75\%$), and its errors are spread over all the other classes. It is closer to a category of other vessels than to one type of ship.
+
+\subsection{Groups of features}
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{lccc}
+    \toprule
+    Features                & Number & Accuracy & Brier score \\
+    \midrule
+    Static only             & 3      & 0.598    & 0.567       \\
+    Track only              & 40     & 0.709    & 0.400       \\
+    All except the location & 41     & 0.785    & 0.312       \\
+    All                     & 43     & 0.817    & 0.273       \\
+    \bottomrule
+  \end{tabular}
+  \caption{Gradient boosting (final configuration) trained on different groups of features, on the five outer folds.}
+  \label{tab:groups}
+\end{table}
+
+Table~\ref{tab:groups} shows that both types of information are needed. The dimensions alone give $60\%$, the track alone $71\%$, and both together $82\%$. The dimensions describe the size of the vessel and the track describes its movement. The CNN also uses both, but it stays below gradient boosting on the track alone.
+
+The mean latitude and longitude add $3.2$ points, probably because some types of vessels stay in specific areas. This helps here because the test vessels sail in the same waters, but the model would probably be less accurate in another region.
+
+\subsection{Impact of the split by vessel}
+\label{sec:leakage}
+
+We evaluated the final configuration again with folds made of random tracks instead of vessels. The accuracy rises from $81.7\%$ to $90.0\%$ and the Brier score goes from $0.273$ to $0.148$. This higher score is misleading: tracks of the same vessel are then in both the training and the test folds, with the same dimensions and often the same route, so the model can recognise the vessel itself. With this split, we would have announced an accuracy more than 8 points too high, which is the largest effect of all our choices in the protocol.
+
+\subsection{Final predictions and estimated accuracy}
+
+The final model ($\mu=0.03$, 31 leaves, 500 iterations, at least 50 objects per leaf) is retrained on the 20\,559 tracks and predicts the 8\,811 tracks of the test set (\texttt{submissionGB.csv}). We submit $\widehat{Acc}_{TS}=0.8145$, the result of the nested cross-validation.
+
+\section{Conclusion}
+
+Gradient boosting on 43 hand-made features gives the best results, with an estimated accuracy of $81.5\%$ and a Brier score of $0.274$. With the same features, QDA is limited by its Gaussian hypothesis, while a tree needs no hypothesis on the distributions and boosting reduces the bias of a single tree. The CNN reads the positions directly but is less accurate than a simple tree on our features, so the representation of the tracks mattered as much as the choice of the algorithm. Splitting the folds by track instead of by vessel would have overestimated the accuracy by 8 points.
+
+Choosing the number of iterations with the Brier score instead of the accuracy would improve the probabilities, for an accuracy about half a point lower. For the CNN, we could tune the architecture or give it our 43 features in addition to the sequence. The confusion between cargo ships and tankers will probably remain the main limit, as their tracks contain little information to separate them.
+
+\section*{AI-use declaration}
+\subsection*{Louis Bollinne}
+
+\subsection*{Evan Jeanpierre}
+
+\begin{thebibliography}{99}
+\bibitem{course} P.~Geurts and L.~Wehenkel. \emph{ELEN0062 Introduction to Machine Learning}, lecture slides. University of Li\`ege, 2026--2027.
+\bibitem{statement} ELEN0062 Project 3: Competition, vessel type classification. Statement and starter code (\texttt{starter\_code.py}), University of Li\`ege, 2026.
+\bibitem{dma} Danish Maritime Authority. AIS data, from which the dataset of the project is derived.
+\bibitem{ais} International Telecommunication Union. \emph{Recommendation ITU-R M.1371-5: Technical characteristics for an automatic identification system using time division multiple access in the VHF maritime mobile band}, 2014.
+\bibitem{esl} T.~Hastie, R.~Tibshirani and J.~Friedman. \emph{The Elements of Statistical Learning}, 2nd edition, Section~4.3 (linear and quadratic discriminant analysis). Springer, 2009.
+\bibitem{friedman} J.~H.~Friedman. Greedy function approximation: a gradient boosting machine. \emph{Annals of Statistics}, 29(5):1189--1232, 2001.
+\bibitem{lecun} Y.~LeCun, L.~Bottou, Y.~Bengio and P.~Haffner. Gradient-based learning applied to document recognition. \emph{Proceedings of the IEEE}, 86(11):2278--2324, 1998.
+\bibitem{dropout} N.~Srivastava, G.~Hinton, A.~Krizhevsky, I.~Sutskever and R.~Salakhutdinov. Dropout: a simple way to prevent neural networks from overfitting. \emph{Journal of Machine Learning Research}, 15:1929--1958, 2014.
+\bibitem{adam} D.~P.~Kingma and J.~Ba. Adam: a method for stochastic optimization. \emph{International Conference on Learning Representations}, 2015.
+\bibitem{sklearn} F.~Pedregosa et al. Scikit-learn: machine learning in Python. \emph{Journal of Machine Learning Research}, 12:2825--2830, 2011.
+\bibitem{pytorch} A.~Paszke et al. PyTorch: an imperative style, high-performance deep learning library. \emph{Advances in Neural Information Processing Systems 32}, 2019.
+\bibitem{numpy} C.~R.~Harris et al. Array programming with NumPy. \emph{Nature}, 585:357--362, 2020.
+\bibitem{pandas} W.~McKinney. Data structures for statistical computing in Python. \emph{Proceedings of the 9th Python in Science Conference}, 2010.
+\bibitem{matplotlib} J.~D.~Hunter. Matplotlib: a 2D graphics environment. \emph{Computing in Science \& Engineering}, 9(3):90--95, 2007.
+\bibitem{claude} Anthropic. Claude, generative AI assistant, 2026. Its use is described in the AI-use declaration.
+\end{thebibliography}
+
+\end{document}
